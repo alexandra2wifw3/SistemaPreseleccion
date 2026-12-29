@@ -1,16 +1,54 @@
 from flask import (
-    Blueprint, render_template, request,
-    redirect, url_for, session, jsonify
+    Blueprint, render_template, redirect, url_for,
+    session, jsonify, flash, abort
 )
-from services.db import get_db, release_db
-from services.analisis import consultar_simulador, calcular_score
-from services.cv_parser import analizar_cv, CV_IA_DELAY_SEGUNDOS
-from routes.auth      import login_requerido
-from datetime import date
+from services.db import conexion
+from services.analisis import nivel_riesgo
+from services.cierre_automatico import cerrar_vencidas, solicitar_analisis, en_analisis
+from services.storage import url_firmada
+from services.trazabilidad import registrar, historial_postulante
+from services.utilidades import hoy_ecuador
+from routes.auth import login_requerido
 import json
-import time
 
 dashboard_bp = Blueprint("dashboard", __name__)
+
+
+def _vacante_del_reclutador(cur, id_vacante):
+    """La vacante solo si pertenece al reclutador en sesión (si no, None)."""
+    cur.execute("""
+        SELECT * FROM vacante
+        WHERE id_vacante = %s AND id_reclutador = %s
+    """, (id_vacante, session["reclutador_id"]))
+    return cur.fetchone()
+
+
+def _vacante_cerrada(vacante):
+    """El análisis se hace solo al cierre: manual o por fecha límite vencida."""
+    return vacante["estado"] != "abierta" or vacante["fecha_cierre"] < hoy_ecuador()
+
+
+def _candidato_del_reclutador(cur, id_postulante):
+    """
+    El candidato con su resultado, solo si postuló a una vacante del
+    reclutador en sesión (HU-07: únicamente quien creó la vacante puede verlo).
+    """
+    cur.execute("""
+        SELECT p.*,
+               r.score_regulatorio, r.score_cv, r.score_total,
+               r.licencia_tipo, r.licencia_estado, r.licencia_puntos,
+               r.citaciones_pendientes, r.deuda_pendiente,
+               r.detalle_json, r.procesado_at,
+               v.titulo AS vacante_titulo
+        FROM postulante p
+        JOIN vacante v
+               ON v.id_vacante = p.id_vacante
+        LEFT JOIN resultado_analisis r
+               ON r.id_postulante = p.id_postulante
+        WHERE p.id_postulante = %s
+          AND v.id_reclutador = %s
+    """, (id_postulante, session["reclutador_id"]))
+    return cur.fetchone()
 
 
 # -- GET /reclutador — Panel principal ----------------------------
@@ -18,44 +56,42 @@ dashboard_bp = Blueprint("dashboard", __name__)
 @dashboard_bp.route("/reclutador/dashboard")
 @login_requerido
 def index():
-    conn = get_db()
-    cur  = conn.cursor()
+    with conexion() as conn:
+        cur = conn.cursor()
 
-    # Resumen general de todas las vacantes del reclutador
-    cur.execute("""
-        SELECT
-            COUNT(DISTINCT v.id_vacante)                        AS total_vacantes,
-            COUNT(p.id_postulante)                              AS total_postulantes,
-            COUNT(CASE WHEN p.estado = 'aprobado'  THEN 1 END) AS aprobados,
-            COUNT(CASE WHEN p.estado = 'rechazado' THEN 1 END) AS rechazados,
-            COUNT(CASE WHEN p.estado = 'pendiente' THEN 1 END) AS pendientes
-        FROM vacante v
-        LEFT JOIN postulante p ON p.id_vacante = v.id_vacante
-        WHERE v.id_reclutador = %s
-    """, (session["reclutador_id"],))
-    stats = cur.fetchone()
+        # Resumen general de todas las vacantes del reclutador
+        cur.execute("""
+            SELECT
+                COUNT(DISTINCT v.id_vacante)                        AS total_vacantes,
+                COUNT(p.id_postulante)                              AS total_postulantes,
+                COUNT(CASE WHEN p.estado = 'aprobado'  THEN 1 END) AS aprobados,
+                COUNT(CASE WHEN p.estado = 'rechazado' THEN 1 END) AS rechazados,
+                COUNT(CASE WHEN p.estado = 'pendiente' THEN 1 END) AS pendientes
+            FROM vacante v
+            LEFT JOIN postulante p ON p.id_vacante = v.id_vacante
+            WHERE v.id_reclutador = %s
+        """, (session["reclutador_id"],))
+        stats = cur.fetchone()
 
-    # Últimas vacantes
-    cur.execute("""
-        SELECT v.*,
-               COUNT(p.id_postulante) AS total_postulantes
-        FROM vacante v
-        LEFT JOIN postulante p ON p.id_vacante = v.id_vacante
-        WHERE v.id_reclutador = %s
-        GROUP BY v.id_vacante
-        ORDER BY v.created_at DESC
-        LIMIT 5
-    """, (session["reclutador_id"],))
-    vacantes = cur.fetchall()
-
-    cur.close()
-    release_db(conn)
+        # Últimas vacantes
+        cur.execute("""
+            SELECT v.*,
+                   COUNT(p.id_postulante) AS total_postulantes
+            FROM vacante v
+            LEFT JOIN postulante p ON p.id_vacante = v.id_vacante
+            WHERE v.id_reclutador = %s
+            GROUP BY v.id_vacante
+            ORDER BY v.created_at DESC
+            LIMIT 5
+        """, (session["reclutador_id"],))
+        vacantes = cur.fetchall()
+        cur.close()
 
     return render_template(
         "reclutador/dashboard.html",
         stats=stats,
         vacantes=vacantes,
-        hoy=date.today()
+        hoy=hoy_ecuador()
     )
 
 
@@ -63,44 +99,52 @@ def index():
 @dashboard_bp.route("/reclutador/vacante/<int:id_vacante>/resultados")
 @login_requerido
 def resultados(id_vacante):
-    conn = get_db()
-    cur  = conn.cursor()
+    with conexion() as conn:
+        cur = conn.cursor()
 
-    # Verificar que la vacante pertenece al reclutador
-    cur.execute("""
-        SELECT * FROM vacante
-        WHERE id_vacante = %s AND id_reclutador = %s
-    """, (id_vacante, session["reclutador_id"]))
-    vacante = cur.fetchone()
+        # Verificar que la vacante pertenece al reclutador
+        vacante = _vacante_del_reclutador(cur, id_vacante)
+        if not vacante:
+            cur.close()
+            abort(404)
 
-    if not vacante:
-        cur.close(); release_db(conn)
-        return render_template("404.html"), 404
+        # Si venció y el cierre automático aún no pasó, se cierra ahora
+        if vacante["estado"] == "abierta" and vacante["fecha_cierre"] < hoy_ecuador():
+            if cerrar_vencidas(conn):
+                solicitar_analisis(id_vacante)
+            vacante = _vacante_del_reclutador(cur, id_vacante)
 
-    # Ranking de postulantes ordenado por score
-    cur.execute("""
-        SELECT
-            p.*,
-            r.score_regulatorio,
-            r.score_cv,
-            r.score_total,
-            r.licencia_tipo,
-            r.licencia_estado,
-            r.licencia_puntos,
-            r.citaciones_pendientes,
-            r.deuda_pendiente,
-            r.detalle_json,
-            r.procesado_at
-        FROM postulante p
-        LEFT JOIN resultado_analisis r
-               ON r.id_postulante = p.id_postulante
-        WHERE p.id_vacante = %s
-        ORDER BY r.score_total DESC NULLS LAST,
-                 p.created_at ASC
-    """, (id_vacante,))
-    candidatos = cur.fetchall()
+        # Ranking ordenado por score. El score total tiene tope de 100, así que
+        # varios postulantes pueden empatar: los empates se ordenan por el bono
+        # de la hoja de vida y luego por el score regulatorio (antes decidía
+        # el orden de postulación).
+        cur.execute("""
+            SELECT
+                p.*,
+                r.score_regulatorio,
+                r.score_cv,
+                r.score_total,
+                r.licencia_tipo,
+                r.licencia_estado,
+                r.licencia_puntos,
+                r.citaciones_pendientes,
+                r.deuda_pendiente,
+                r.detalle_json,
+                r.procesado_at
+            FROM postulante p
+            LEFT JOIN resultado_analisis r
+                   ON r.id_postulante = p.id_postulante
+            WHERE p.id_vacante = %s
+            ORDER BY r.score_total       DESC NULLS LAST,
+                     r.score_cv          DESC NULLS LAST,
+                     r.score_regulatorio DESC NULLS LAST,
+                     p.created_at ASC
+        """, (id_vacante,))
+        candidatos = cur.fetchall()
+        cur.close()
 
-    # Adjuntar alertas de revision (vienen dentro de detalle_json)
+    # Adjuntar alertas de revisión (vienen dentro de detalle_json) y el
+    # nivel de riesgo que se deriva de ellas
     for c in candidatos:
         alertas = []
         if c.get("detalle_json"):
@@ -109,34 +153,38 @@ def resultados(id_vacante):
             except Exception:
                 alertas = []
         c["alertas"] = alertas
+        c["nivel_riesgo"] = nivel_riesgo(alertas) if c["score_total"] is not None else None
 
     # Estadísticas del ranking
     total      = len(candidatos)
     aprobados  = sum(1 for c in candidatos if c["estado"] == "aprobado")
     rechazados = sum(1 for c in candidatos if c["estado"] == "rechazado")
     pendientes = sum(1 for c in candidatos if c["estado"] == "pendiente")
+    con_alertas = sum(1 for c in candidatos if c["alertas"])
+    riesgo_alto = sum(1 for c in candidatos if c["nivel_riesgo"] == "alto")
 
-    # Promedio de score
-    scores = [c["score_total"] for c in candidatos if c["score_total"]]
+    # Promedio de score (incluye a quienes obtuvieron 0)
+    scores = [c["score_total"] for c in candidatos if c["score_total"] is not None]
     promedio = round(sum(scores) / len(scores), 1) if scores else 0
 
     stats = {
-        "total":      total,
-        "aprobados":  aprobados,
-        "rechazados": rechazados,
-        "pendientes": pendientes,
-        "promedio":   promedio,
+        "total":       total,
+        "aprobados":   aprobados,
+        "rechazados":  rechazados,
+        "pendientes":  pendientes,
+        "con_alertas": con_alertas,
+        "riesgo_alto": riesgo_alto,
+        "promedio":    promedio,
     }
-
-    cur.close()
-    release_db(conn)
 
     return render_template(
         "reclutador/candidatos.html",
         vacante=vacante,
         candidatos=candidatos,
         stats=stats,
-        mejor=candidatos[0] if candidatos else None
+        mejor=candidatos[0] if candidatos else None,
+        puede_procesar=_vacante_cerrada(vacante),
+        analizando=en_analisis(id_vacante)
     )
 
 
@@ -144,26 +192,15 @@ def resultados(id_vacante):
 @dashboard_bp.route("/reclutador/candidato/<int:id_postulante>")
 @login_requerido
 def detalle_candidato(id_postulante):
-    conn = get_db()
-    cur  = conn.cursor()
-
-    cur.execute("""
-        SELECT p.*,
-               r.score_regulatorio, r.score_cv, r.score_total,
-               r.licencia_tipo, r.licencia_estado, r.licencia_puntos,
-               r.citaciones_pendientes, r.deuda_pendiente,
-               r.detalle_json, r.procesado_at
-        FROM postulante p
-        LEFT JOIN resultado_analisis r
-               ON r.id_postulante = p.id_postulante
-        WHERE p.id_postulante = %s
-    """, (id_postulante,))
-    candidato = cur.fetchone()
-    cur.close()
-    release_db(conn)
+    with conexion() as conn:
+        cur = conn.cursor()
+        candidato = _candidato_del_reclutador(cur, id_postulante)
+        cur.close()
 
     if not candidato:
-        return render_template("404.html"), 404
+        abort(404)
+
+    historial = historial_postulante(id_postulante)
 
     # Parsear el JSON del detalle
     detalle = {}
@@ -173,93 +210,79 @@ def detalle_candidato(id_postulante):
         except Exception:
             detalle = {}
 
+    riesgo = (nivel_riesgo(detalle.get("alertas", []))
+              if candidato["score_total"] is not None else None)
+
     return render_template(
         "reclutador/detalle_candidato.html",
         candidato=candidato,
-        detalle=detalle
+        detalle=detalle,
+        historial=historial,
+        riesgo=riesgo
     )
 
 
-# -- POST /reclutador/vacante/<id>/procesar — Procesar pendientes ----------------------------
-# Se activa manualmente cuando el reclutador quiere re-analizar
+# -- GET /reclutador/candidato/<id>/cv — Ver hoja de vida ----------------------------
+# Los CV ya no se abren con una URL pública: se verifica que el candidato sea
+# del reclutador, se registra el acceso y se genera un enlace temporal.
+@dashboard_bp.route("/reclutador/candidato/<int:id_postulante>/cv")
+@login_requerido
+def ver_cv(id_postulante):
+    with conexion() as conn:
+        cur = conn.cursor()
+        candidato = _candidato_del_reclutador(cur, id_postulante)
+        if not candidato or not candidato["archivo_pdf"]:
+            cur.close()
+            abort(404)
+
+        cur.close()
+
+    try:
+        url = url_firmada(candidato["archivo_pdf"])
+    except Exception as e:
+        print(f"[ver_cv] Error generando enlace del CV {id_postulante}: {e}")
+        flash("No se pudo abrir la hoja de vida. Intenta de nuevo en unos minutos.", "error")
+        return redirect(url_for("dashboard.detalle_candidato", id_postulante=id_postulante))
+
+    registrar("ver_cv", "ok",
+              id_postulante=id_postulante,
+              id_vacante=candidato["id_vacante"],
+              id_reclutador=session["reclutador_id"],
+              origen="reclutador",
+              detalle=f"{session.get('reclutador_nombre') or 'El reclutador'} abrió la hoja de vida")
+
+    return redirect(url)
+
+
+# -- POST /reclutador/vacante/<id>/procesar — Reintentar análisis ----------------------------
+# El análisis corre solo al cerrar la vacante. Este botón sirve para volver a
+# intentar con quienes quedaron 'pendiente' (el simulador o el almacenamiento
+# no respondieron, o hubo un error), sin esperar a la próxima revisión.
 @dashboard_bp.route(
     "/reclutador/vacante/<int:id_vacante>/procesar",
     methods=["POST"]
 )
 @login_requerido
 def procesar_pendientes(id_vacante):
-    conn = get_db()
-    cur  = conn.cursor()
+    with conexion() as conn:
+        cur = conn.cursor()
+        vacante = _vacante_del_reclutador(cur, id_vacante)
+        if not vacante:
+            cur.close()
+            return jsonify({"error": "Vacante no encontrada."}), 404
 
-    cur.execute("""
-        SELECT id_postulante, cedula, archivo_pdf
-        FROM postulante
-        WHERE id_vacante = %s AND estado = 'pendiente'
-    """, (id_vacante,))
-    pendientes = cur.fetchall()
+        if not _vacante_cerrada(vacante):
+            cur.close()
+            return jsonify({
+                "error": "La vacante sigue abierta: el análisis se realiza al cerrarla."
+            }), 409
 
-    procesados = 0
-    for i, p in enumerate(pendientes):
-        try:
-            resultado_cv    = analizar_cv(p["archivo_pdf"])
-            datos_simulador = consultar_simulador(p["cedula"])
-            resultado       = calcular_score(datos_simulador, resultado_cv, p["cedula"])
+        # Si venció por fecha pero aún figura abierta, se registra el cierre
+        if vacante["estado"] == "abierta":
+            cerrar_vencidas(conn)
+        cur.close()
 
-            # Guardar resultado
-            cur.execute("""
-                INSERT INTO resultado_analisis
-                    (id_postulante, score_regulatorio, score_cv,
-                     score_total, licencia_tipo, licencia_estado,
-                     licencia_puntos, citaciones_pendientes,
-                     deuda_pendiente, detalle_json)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-                ON CONFLICT (id_postulante)
-                DO UPDATE SET
-                    score_regulatorio  = EXCLUDED.score_regulatorio,
-                    score_cv           = EXCLUDED.score_cv,
-                    score_total        = EXCLUDED.score_total,
-                    licencia_tipo      = EXCLUDED.licencia_tipo,
-                    licencia_estado    = EXCLUDED.licencia_estado,
-                    licencia_puntos    = EXCLUDED.licencia_puntos,
-                    citaciones_pendientes = EXCLUDED.citaciones_pendientes,
-                    deuda_pendiente    = EXCLUDED.deuda_pendiente,
-                    detalle_json       = EXCLUDED.detalle_json,
-                    procesado_at       = CURRENT_TIMESTAMP
-            """, (
-                p["id_postulante"],
-                resultado["score_regulatorio"],
-                resultado["score_cv"],
-                resultado["score_total"],
-                resultado["licencia_tipo"],
-                resultado["licencia_estado"],
-                resultado["licencia_puntos"],
-                resultado["citaciones_pendientes"],
-                resultado["deuda_pendiente"],
-                json.dumps(resultado, ensure_ascii=False)
-            ))
-
-            cur.execute("""
-                UPDATE postulante
-                SET score_total = %s, estado = %s
-                WHERE id_postulante = %s
-            """, (resultado["score_total"],
-                  resultado["estado"],
-                  p["id_postulante"]))
-
-            procesados += 1
-
-        except Exception as e:
-            print(f"[dashboard] Error procesando {p['cedula']}: {e}")
-
-        # Pausa entre cada CV para no saturar el rate limit de Gemini
-        if i < len(pendientes) - 1:
-            time.sleep(CV_IA_DELAY_SEGUNDOS)
-
-    conn.commit()
-    cur.close()
-    release_db(conn)
-
+    solicitar_analisis(id_vacante, reintentar_errores=True)
     return jsonify({
-        "mensaje":    f"{procesados} postulantes procesados.",
-        "procesados": procesados
-    })
+        "mensaje": "Análisis iniciado. La página se actualiza sola mientras avanza."
+    }), 202
