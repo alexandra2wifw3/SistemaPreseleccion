@@ -1,47 +1,48 @@
 from flask import (
     Blueprint, render_template, request,
-    redirect, url_for, session, flash, jsonify
+    redirect, url_for, session, flash, abort
 )
-from services.db import get_db, release_db
+from services.db import conexion
+from services.cierre_automatico import cerrar_vencidas, solicitar_analisis
+from services.trazabilidad import registrar
+from services.utilidades import hoy_ecuador
 from routes.auth import login_requerido
 from datetime import date
-from services.analisis import consultar_simulador, calcular_score
-from services.cv_parser import analizar_cv, CV_IA_DELAY_SEGUNDOS
-import json
-import time
 
 vacantes_bp = Blueprint("vacantes", __name__)
+
+
+def _cerrar_vencidas_y_analizar(conn):
+    """
+    Cierra las vacantes vencidas (fecha de Ecuador, no UTC) y, si se cerró
+    alguna, pide el análisis de inmediato. El proceso de cierre automático
+    ya lo hace al encender y cada cierto tiempo; esto solo evita esperar a
+    la próxima revisión cuando alguien abre la página justo después.
+    """
+    if cerrar_vencidas(conn):
+        solicitar_analisis()
 
 
 # -- GET / — Lista pública de vacantes abiertas ----------------------------
 @vacantes_bp.route("/")
 def index():
-    conn = get_db()
-    cur  = conn.cursor()
+    with conexion() as conn:
+        _cerrar_vencidas_y_analizar(conn)
+        cur = conn.cursor()
 
-    # Cerrar automáticamente vacantes vencidas
-    cur.execute("""
-        UPDATE vacante
-        SET estado = 'cerrada'
-        WHERE fecha_cierre < CURRENT_DATE
-          AND estado = 'abierta'
-    """)
-    conn.commit()
-
-    # Traer solo las abiertas
-    cur.execute("""
-        SELECT v.*, r.nombre AS nombre_reclutador,
-               COUNT(p.id_postulante) AS total_postulantes
-        FROM vacante v
-        JOIN reclutador r ON r.id_reclutador = v.id_reclutador
-        LEFT JOIN postulante p ON p.id_vacante = v.id_vacante
-        WHERE v.estado = 'abierta'
-        GROUP BY v.id_vacante, r.nombre
-        ORDER BY v.fecha_cierre ASC
-    """)
-    vacantes = cur.fetchall()
-    cur.close()
-    release_db(conn)
+        # Traer solo las abiertas
+        cur.execute("""
+            SELECT v.*, r.nombre AS nombre_reclutador,
+                   COUNT(p.id_postulante) AS total_postulantes
+            FROM vacante v
+            JOIN reclutador r ON r.id_reclutador = v.id_reclutador
+            LEFT JOIN postulante p ON p.id_vacante = v.id_vacante
+            WHERE v.estado = 'abierta'
+            GROUP BY v.id_vacante, r.nombre
+            ORDER BY v.fecha_cierre ASC
+        """)
+        vacantes = cur.fetchall()
+        cur.close()
 
     return render_template("public/vacantes.html", vacantes=vacantes)
 
@@ -49,28 +50,29 @@ def index():
 # -- GET /vacante/<id> — Detalle público de una vacante ----------------------------
 @vacantes_bp.route("/vacante/<int:id_vacante>")
 def detalle(id_vacante):
-    conn = get_db()
-    cur  = conn.cursor()
-    cur.execute("""
-        SELECT v.*, r.nombre AS nombre_reclutador
-        FROM vacante v
-        JOIN reclutador r ON r.id_reclutador = v.id_reclutador
-        WHERE v.id_vacante = %s
-    """, (id_vacante,))
-    vacante = cur.fetchone()
-    cur.close()
-    release_db(conn)
+    with conexion() as conn:
+        cur = conn.cursor()
+        cur.execute("""
+            SELECT v.*, r.nombre AS nombre_reclutador
+            FROM vacante v
+            JOIN reclutador r ON r.id_reclutador = v.id_reclutador
+            WHERE v.id_vacante = %s
+        """, (id_vacante,))
+        vacante = cur.fetchone()
+        cur.close()
 
     if not vacante:
-        return render_template("404.html"), 404
+        abort(404)
 
-    # Verificar si está expirada
-    expirada = vacante["fecha_cierre"] < date.today()
+    # Cerrada si venció la fecha o si el reclutador la cerró manualmente
+    vencida        = vacante["fecha_cierre"] < hoy_ecuador()
+    cerrada_manual = vacante["estado"] != "abierta" and not vencida
 
     return render_template(
         "public/formulario.html",
         vacante=vacante,
-        expirada=expirada
+        expirada=vencida or cerrada_manual,
+        cerrada_manual=cerrada_manual
     )
 
 
@@ -78,28 +80,28 @@ def detalle(id_vacante):
 @vacantes_bp.route("/reclutador/vacantes")
 @login_requerido
 def admin_vacantes():
-    conn = get_db()
-    cur  = conn.cursor()
-    cur.execute("""
-        SELECT v.*,
-               COUNT(p.id_postulante)                          AS total_postulantes,
-               COUNT(CASE WHEN p.estado='aprobado'  THEN 1 END) AS aprobados,
-               COUNT(CASE WHEN p.estado='rechazado' THEN 1 END) AS rechazados,
-               COUNT(CASE WHEN p.estado='pendiente' THEN 1 END) AS pendientes
-        FROM vacante v
-        LEFT JOIN postulante p ON p.id_vacante = v.id_vacante
-        WHERE v.id_reclutador = %s
-        GROUP BY v.id_vacante
-        ORDER BY v.created_at DESC
-    """, (session["reclutador_id"],))
-    vacantes = cur.fetchall()
-    cur.close()
-    release_db(conn)
+    with conexion() as conn:
+        _cerrar_vencidas_y_analizar(conn)
+        cur = conn.cursor()
+        cur.execute("""
+            SELECT v.*,
+                   COUNT(p.id_postulante)                          AS total_postulantes,
+                   COUNT(CASE WHEN p.estado='aprobado'  THEN 1 END) AS aprobados,
+                   COUNT(CASE WHEN p.estado='rechazado' THEN 1 END) AS rechazados,
+                   COUNT(CASE WHEN p.estado='pendiente' THEN 1 END) AS pendientes
+            FROM vacante v
+            LEFT JOIN postulante p ON p.id_vacante = v.id_vacante
+            WHERE v.id_reclutador = %s
+            GROUP BY v.id_vacante
+            ORDER BY v.created_at DESC
+        """, (session["reclutador_id"],))
+        vacantes = cur.fetchall()
+        cur.close()
 
     return render_template(
         "reclutador/vacantes.html",
         vacantes=vacantes,
-        hoy=date.today()
+        hoy=hoy_ecuador()
     )
 
 
@@ -126,26 +128,23 @@ def nueva_vacante_post():
     # Validar que la fecha sea futura
     try:
         fc = date.fromisoformat(fecha_cierre)
-        if fc <= date.today():
+        if fc <= hoy_ecuador():
             flash("La fecha de cierre debe ser futura.", "error")
             return render_template("reclutador/vacante_new.html")
     except ValueError:
         flash("Fecha inválida.", "error")
         return render_template("reclutador/vacante_new.html")
 
-    conn = get_db()
-    cur  = conn.cursor()
-    cur.execute("""
-        INSERT INTO vacante
-            (titulo, descripcion, requisitos, fecha_cierre, id_reclutador)
-        VALUES (%s, %s, %s, %s, %s)
-        RETURNING id_vacante
-    """, (titulo, descripcion, requisitos, fecha_cierre,
-          session["reclutador_id"]))
-    nueva = cur.fetchone()
-    conn.commit()
-    cur.close()
-    release_db(conn)
+    with conexion() as conn:
+        cur = conn.cursor()
+        cur.execute("""
+            INSERT INTO vacante
+                (titulo, descripcion, requisitos, fecha_cierre, id_reclutador)
+            VALUES (%s, %s, %s, %s, %s)
+        """, (titulo, descripcion, requisitos, fecha_cierre,
+              session["reclutador_id"]))
+        conn.commit()
+        cur.close()
 
     flash(f"Vacante '{titulo}' creada correctamente.", "success")
     return redirect(url_for("vacantes.admin_vacantes"))
@@ -155,63 +154,29 @@ def nueva_vacante_post():
 @vacantes_bp.route("/reclutador/vacante/<int:id_vacante>/cerrar", methods=["POST"])
 @login_requerido
 def cerrar_vacante(id_vacante):
-    conn = get_db()
-    cur  = conn.cursor()
+    with conexion() as conn:
+        cur = conn.cursor()
+        cur.execute("""
+            UPDATE vacante SET estado = 'cerrada'
+            WHERE id_vacante = %s AND id_reclutador = %s
+            RETURNING titulo
+        """, (id_vacante, session["reclutador_id"]))
+        vacante = cur.fetchone()
+        conn.commit()
+        cur.close()
 
-    cur.execute("""
-        UPDATE vacante SET estado = 'cerrada'
-        WHERE id_vacante = %s AND id_reclutador = %s
-    """, (id_vacante, session["reclutador_id"]))
-    conn.commit()
+    # Solo el reclutador que creó la vacante puede cerrarla
+    if not vacante:
+        abort(404)
 
-    # -- Procesar todos los postulantes pendientes ----------------------------
-    cur.execute("""
-        SELECT id_postulante, cedula, archivo_pdf
-        FROM postulante
-        WHERE id_vacante = %s AND estado = 'pendiente'
-    """, (id_vacante,))
-    pendientes = cur.fetchall()
+    registrar("cierre_vacante", "ok", id_vacante=id_vacante,
+              id_reclutador=session["reclutador_id"], origen="reclutador",
+              detalle=f"Vacante «{vacante['titulo']}» cerrada manualmente por "
+                      f"{session.get('reclutador_nombre') or 'el reclutador'}")
 
-    for i, p in enumerate(pendientes):
-        try:
-            resultado_cv    = analizar_cv(p["archivo_pdf"])
-            datos_simulador = consultar_simulador(p["cedula"])
-            resultado       = calcular_score(datos_simulador, resultado_cv, p["cedula"])
-
-            cur.execute("""
-                INSERT INTO resultado_analisis
-                    (id_postulante, score_regulatorio, score_cv,
-                     score_total, licencia_tipo, licencia_estado,
-                     licencia_puntos, citaciones_pendientes,
-                     deuda_pendiente, detalle_json)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-                ON CONFLICT (id_postulante) DO UPDATE SET
-                    score_total = EXCLUDED.score_total,
-                    procesado_at = CURRENT_TIMESTAMP
-            """, (
-                p["id_postulante"],
-                resultado["score_regulatorio"], resultado["score_cv"],
-                resultado["score_total"], resultado["licencia_tipo"],
-                resultado["licencia_estado"], resultado["licencia_puntos"],
-                resultado["citaciones_pendientes"], resultado["deuda_pendiente"],
-                json.dumps(resultado, ensure_ascii=False)
-            ))
-
-            cur.execute("""
-                UPDATE postulante SET score_total=%s, estado=%s
-                WHERE id_postulante=%s
-            """, (resultado["score_total"], resultado["estado"], p["id_postulante"]))
-
-        except Exception as e:
-            print(f"[cerrar_vacante] Error procesando {p['cedula']}: {e}")
-
-        # Pausa entre cada CV para no saturar el rate limit de Gemini
-        if i < len(pendientes) - 1:
-            time.sleep(CV_IA_DELAY_SEGUNDOS)
-
-    conn.commit()
-    cur.close()
-    release_db(conn)
-
-    flash("Vacante cerrada. Postulantes analizados y rankeados.", "success")
-    return redirect(url_for("vacantes.admin_vacantes"))
+    # El análisis de los postulantes corre en segundo plano: la página de
+    # resultados muestra el avance y se actualiza sola hasta terminar.
+    solicitar_analisis(id_vacante)
+    flash("Vacante cerrada. El sistema está analizando a los postulantes; "
+          "el ranking se completa en esta página a medida que terminan.", "success")
+    return redirect(url_for("dashboard.resultados", id_vacante=id_vacante))
