@@ -1,10 +1,57 @@
 import requests as req
 import os
-from datetime import date, datetime
+import time
+from services.utilidades import parsear_fecha, hoy_ecuador
 
 VERIFICACION_URL = os.getenv(
     "VERIFICACION_URL"
 )
+
+# Score total mínimo para que el sistema sugiera "aprobado".
+UMBRAL_APROBACION = 60
+
+# Licencias profesionales según la ANT (tabla 4 de la tesis).
+# A, B y F son no profesionales y no habilitan para conducir en una flota.
+LICENCIAS_PROFESIONALES_ANT = {"A1", "C", "C1", "D", "E", "G"}
+
+# ════════════════════════════════════════════════════════════════
+#  NIVELES DE RIESGO
+#  Se derivan de las alertas de revisión manual: no cambian el score ni el
+#  estado (aprobado/rechazado), solo ordenan la revisión de RR.HH.
+#
+#  Alto  → el postulante incumple alguna condición de la regla de referencia
+#          de la tesis: licencia activa y ninguna infracción grave o muy
+#          grave pendiente (o no se pudo verificar su situación).
+#  Medio → hay inconsistencias que revisar (CV ilegible, la licencia o la
+#          cédula del CV no coinciden con el registro).
+#  Bajo  → sin alertas.
+# ════════════════════════════════════════════════════════════════
+SEVERIDAD_ALERTA = {
+    "cedula_sin_registro":          "alta",
+    "sin_licencia_registrada":      "alta",
+    "licencia_suspendida":          "alta",
+    "licencia_no_activa":           "alta",
+    "licencia_vencida":             "alta",
+    "licencia_no_profesional":      "alta",
+    "citacion_muy_grave_pendiente": "alta",
+    "citacion_grave_pendiente":     "alta",
+    "licencia_no_coincide":         "media",
+    "cv_no_legible":                "media",
+    "cedula_no_coincide":           "media",
+}
+
+
+def nivel_riesgo(alertas):
+    """'alto', 'medio' o 'bajo' según la alerta más seria del postulante."""
+    severidades = {
+        SEVERIDAD_ALERTA.get(a.get("tipo"), a.get("severidad") or "media")
+        for a in (alertas or [])
+    }
+    if "alta" in severidades:
+        return "alto"
+    if severidades:
+        return "medio"
+    return "bajo"
 
 # ════════════════════════════════════════════════════════════════
 #  CLASIFICACIÓN LEGAL — COIP 2021
@@ -49,19 +96,44 @@ CLASIFICACION_COIP = {
 def consultar_simulador(cedula):
     """
     Llama al simulador regulatorio con la cédula.
-    Retorna el JSON completo o {} si falla.
+
+    Retorna (datos, info):
+      - datos: JSON completo de la respuesta, o {} si no se obtuvo.
+      - info:  {"estado", "http_status", "detalle", "duracion_ms"}, donde estado es
+          "ok"            → hay datos regulatorios
+          "no_encontrado" → el simulador respondió que la cédula no tiene registro
+          "error"         → la consulta no se completó (servicio caído, timeout,
+                            URL sin configurar). En este caso el postulante NO
+                            debe evaluarse con datos vacíos: se reintenta después.
     """
+    inicio = time.perf_counter()
+    info = {"estado": "error", "http_status": None, "detalle": None, "duracion_ms": None}
+
+    if not VERIFICACION_URL:
+        info["detalle"] = "VERIFICACION_URL no está configurada"
+        return {}, info
+
     try:
         resp = req.post(
-            f"{VERIFICACION_URL}/api/consulta",
+            f"{VERIFICACION_URL.rstrip('/')}/api/consulta",
             json={"tipo": "cedula", "valor": cedula},
-            timeout=10
+            timeout=15
         )
+        info["http_status"] = resp.status_code
         if resp.status_code == 200:
-            return resp.json()
+            info["estado"] = "ok"
+            return resp.json(), info
+        if resp.status_code == 404:
+            info["estado"] = "no_encontrado"
+            info["detalle"] = "La cédula no tiene registros en el simulador"
+            return {}, info
+        info["detalle"] = f"El simulador respondió HTTP {resp.status_code}"
     except Exception as e:
+        info["detalle"] = f"{type(e).__name__}: {e}"
         print(f"[analisis] Error consultando simulador: {e}")
-    return {}
+    finally:
+        info["duracion_ms"] = int((time.perf_counter() - inicio) * 1000)
+    return {}, info
 
 
 def clasificar_infraccion(puntos_restados, nombre_infraccion=""):
@@ -117,7 +189,8 @@ def clasificar_infraccion(puntos_restados, nombre_infraccion=""):
     return "leve"
 
 
-def calcular_score(datos_simulador, resultado_cv=None, cedula_postulante=None):
+def calcular_score(datos_simulador, resultado_cv=None, cedula_postulante=None,
+                   verificacion=None):
     """
     Calcula score 0-100 con respaldo en el COIP 2021.
 
@@ -154,25 +227,28 @@ def calcular_score(datos_simulador, resultado_cv=None, cedula_postulante=None):
     historial_puntos = datos_simulador.get("historial_puntos") or []
 
     resultado_cv     = resultado_cv or {}
+    verificacion     = verificacion or {}
     score_cv         = resultado_cv.get("score_cv", 0)
     cedula_en_cv     = resultado_cv.get("cedula_en_cv") or None
+    licencia_cv      = (resultado_cv.get("licencia_cv") or "").strip().upper() or None
     cv_no_legible    = not resultado_cv.get("desglose_cv")
 
     # -- 1. ESTADO DE LICENCIA (40 pts) ----------------------------
     # Base legal: Art. 186 LOTTTSV — requisito de licencia vigente
-    estado_lic = licencia.get("estado", "")
+    estado_lic    = (licencia.get("estado") or "").strip().upper()
+    tipo_registro = (licencia.get("tipo") or "").strip().upper()   # columna char(2): "B " → "B"
 
-    # Verificar vencimiento real por fecha
-    try:
-        fecha_exp = licencia.get("fecha_expiracion", "")
-        if fecha_exp:
-            exp = datetime.strptime(
-                str(fecha_exp)[:10], "%Y-%m-%d"
-            ).date()
-            if exp < date.today() and estado_lic == "ACTIVA":
-                estado_lic = "CADUCADA"
-    except Exception:
-        pass
+    # Licencia registrada como ACTIVA pero con la fecha de expiración vencida.
+    # El score usa el estado tal como lo registra la verificación (igual que
+    # en la validación de la tesis); el vencimiento solo genera una alerta.
+    # El simulador puede enviar la fecha como '2025-01-15' o como
+    # 'Wed, 15 Jan 2025 00:00:00 GMT' (formato por defecto de Flask).
+    fecha_exp = parsear_fecha(licencia.get("fecha_expiracion"))
+    vencida_por_fecha = (
+        fecha_exp is not None
+        and fecha_exp.date() < hoy_ecuador()
+        and estado_lic == "ACTIVA"
+    )
 
     if estado_lic == "ACTIVA":
         score_lic = 40
@@ -251,18 +327,57 @@ def calcular_score(datos_simulador, resultado_cv=None, cedula_postulante=None):
     # -- Score final con bonus CV ----------------------------
     score_cv_aplicado = min(int(score_cv), 20)
     score_total       = min(100, score_regulatorio + score_cv_aplicado)
-    estado            = "aprobado" if score_total >= 60 else "rechazado"
+    estado            = "aprobado" if score_total >= UMBRAL_APROBACION else "rechazado"
 
     # -- Alertas de revisión manual ----------------------------
     # No cambian el score_total ni el estado: son avisos para que RR.HH.
     # revise el caso antes de decidir, aunque el puntaje lo apruebe.
     alertas = []
 
+    if verificacion.get("estado") == "no_encontrado":
+        alertas.append({
+            "tipo":     "cedula_sin_registro",
+            "severidad": "alta",
+            "mensaje":  "La cédula no tiene registros en la verificación regulatoria — no se pudo comprobar licencia, puntos ni citaciones.",
+        })
+    elif not licencia:
+        alertas.append({
+            "tipo":     "sin_licencia_registrada",
+            "severidad": "alta",
+            "mensaje":  "No se encontró ninguna licencia de conducir registrada para esta cédula.",
+        })
+
     if estado_lic == "SUSPENDIDA":
         alertas.append({
             "tipo":     "licencia_suspendida",
             "severidad": "alta",
             "mensaje":  "Licencia de conducir SUSPENDIDA — sin autorización legal vigente para conducir (Art. 186 LOTTTSV).",
+        })
+    elif licencia and estado_lic != "ACTIVA":
+        alertas.append({
+            "tipo":     "licencia_no_activa",
+            "severidad": "alta",
+            "mensaje":  f"Licencia de conducir no vigente (estado {estado_lic or 'desconocido'}) — debe renovarse antes de conducir (Art. 186 LOTTTSV).",
+        })
+    elif vencida_por_fecha:
+        alertas.append({
+            "tipo":     "licencia_vencida",
+            "severidad": "alta",
+            "mensaje":  f"La licencia figura ACTIVA, pero su fecha de expiración ({fecha_exp.strftime('%d/%m/%Y')}) ya pasó — verificar que esté renovada (Art. 186 LOTTTSV).",
+        })
+
+    if tipo_registro and tipo_registro not in LICENCIAS_PROFESIONALES_ANT:
+        alertas.append({
+            "tipo":     "licencia_no_profesional",
+            "severidad": "alta",
+            "mensaje":  f"La licencia registrada es tipo {tipo_registro}, que no es profesional — no habilita para conducir vehículos de una flota.",
+        })
+
+    if licencia_cv and tipo_registro and licencia_cv != tipo_registro:
+        alertas.append({
+            "tipo":     "licencia_no_coincide",
+            "severidad": "media",
+            "mensaje":  f"La hoja de vida declara licencia tipo {licencia_cv}, pero el registro muestra tipo {tipo_registro}.",
         })
 
     for inf in infracciones_det:
@@ -272,6 +387,20 @@ def calcular_score(datos_simulador, resultado_cv=None, cedula_postulante=None):
                 "severidad": "alta",
                 "mensaje":  f"Citación MUY GRAVE pendiente de pago: {inf['nombre']} ({inf['articulo']}).",
             })
+
+    graves_pendientes = [
+        inf for inf in infracciones_det
+        if inf["clase"] in ("grave_1", "grave_2", "grave_sin_puntos")
+        and (inf.get("estado") or "").lower() == "pendiente"
+    ]
+    if graves_pendientes:
+        nombres = "; ".join(f"{inf['nombre']} ({inf['articulo']})" for inf in graves_pendientes[:3])
+        extra   = f" y {len(graves_pendientes) - 3} más" if len(graves_pendientes) > 3 else ""
+        alertas.append({
+            "tipo":     "citacion_grave_pendiente",
+            "severidad": "alta",
+            "mensaje":  f"{len(graves_pendientes)} citación(es) GRAVE(S) pendiente(s) de pago: {nombres}{extra}.",
+        })
 
     if cv_no_legible:
         alertas.append({
@@ -295,7 +424,7 @@ def calcular_score(datos_simulador, resultado_cv=None, cedula_postulante=None):
         "estado":                 estado,
 
         # -- Datos de licencia ----------------------------
-        "licencia_tipo":          licencia.get("tipo", "—"),
+        "licencia_tipo":          tipo_registro or "—",
         "licencia_estado":        estado_lic or "—",
         "licencia_puntos":        puntos_lic,
 
@@ -326,6 +455,13 @@ def calcular_score(datos_simulador, resultado_cv=None, cedula_postulante=None):
         # -- Alertas de revisión manual para RR.HH. ----------------------------
         "alertas":      alertas,
         "tiene_alertas": len(alertas) > 0,
+        "nivel_riesgo": nivel_riesgo(alertas),
+
+        # -- Evidencia para trazabilidad: qué se extrajo del CV y cómo respondió
+        #    la verificación (antes solo se guardaba el número del bono CV) ------
+        "analisis_cv":  resultado_cv,
+        "verificacion": verificacion,
+        "umbral_aprobacion": UMBRAL_APROBACION,
 
         # -- Base legal  ----------------------------
         "base_legal": {

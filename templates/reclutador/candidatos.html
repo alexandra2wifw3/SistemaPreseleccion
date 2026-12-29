@@ -35,6 +35,11 @@
     <div style="font-family:'DM Mono',monospace;font-size:1.5rem;color:var(--amber);">{{ stats.pendientes }}</div>
   </div>
   <div class="card">
+    <div style="font-size:0.68rem;text-transform:uppercase;letter-spacing:.1em;color:var(--gray);margin-bottom:6px;">Con alertas</div>
+    <div style="font-family:'DM Mono',monospace;font-size:1.5rem;color:var(--red);">{{ stats.con_alertas }}</div>
+    <div style="font-size:0.68rem;color:var(--gray);margin-top:2px;">{{ stats.riesgo_alto }} de riesgo alto</div>
+  </div>
+  <div class="card">
     <div style="font-size:0.68rem;text-transform:uppercase;letter-spacing:.1em;color:var(--gray);margin-bottom:6px;">Score Promedio</div>
     <div style="font-family:'DM Mono',monospace;font-size:1.5rem;">{{ stats.promedio }}</div>
   </div>
@@ -122,9 +127,10 @@
                     <div style="font-weight:700;display:flex;align-items:center;gap:8px;">
                         {{ c.apellidos }} {{ c.nombres }}
                         {% if c.alertas %}
-                        <span class="pill pill-red" style="font-size:.62rem;padding:2px 8px;"
+                        <span class="pill {% if c.nivel_riesgo == 'alto' %}pill-red{% else %}pill-amber{% endif %}"
+                              style="font-size:.62rem;padding:2px 8px;cursor:help;"
                               title="{{ c.alertas|map(attribute='mensaje')|join(' | ') }}">
-                          ⚠ {{ c.alertas|length }} alerta{{ 's' if c.alertas|length > 1 else '' }}
+                          ⚠ Riesgo {{ c.nivel_riesgo }} · {{ c.alertas|length }} alerta{{ 's' if c.alertas|length > 1 else '' }}
                         </span>
                         {% endif %}
                     </div>
@@ -137,7 +143,7 @@
                         •
                         Licencia {{ c.licencia_tipo or '—' }}
                         •
-                        {{ c.licencia_puntos or '—' }} pts
+                        {{ c.licencia_puntos if c.licencia_puntos is not none else '—' }} pts
                     </div>
                 </div>
 
@@ -160,7 +166,7 @@
                             var(--red)
                         {% endif %}
                         ;font-weight:700;">
-                        {{ c.score_total }}
+                        {{ c.score_total if c.score_total is not none else '—' }}
                     </div>
 
                     <div style="
@@ -187,13 +193,24 @@
 </div>
 {% endif %}
 
-<!-- Botón procesar pendientes -->
-{% if stats.pendientes > 0 %}
+<!-- Análisis en segundo plano: corre solo al cerrar la vacante (por fecha o a mano) -->
+{% if analizando %}
+<div class="alert alert-success" id="analisisEnCurso"
+     style="margin-bottom:16px;display:flex;align-items:center;gap:10px;">
+  <div class="spinner" style="display:inline-block;"></div>
+  <span>
+    Analizando postulantes: quedan <strong>{{ stats.pendientes }}</strong> pendientes.
+    Esta página se actualiza sola.
+  </span>
+</div>
+{% elif stats.pendientes > 0 and puede_procesar %}
+<!-- Quedaron pendientes: el simulador o el almacenamiento no respondieron, o hubo un error.
+     El sistema los reintenta solo en la próxima revisión; el botón lo hace ahora. -->
 <div style="margin-bottom:16px;">
   <button class="btn btn-secondary" id="btnProcesar"
           onclick="procesarPendientes({{ vacante.id_vacante }})">
     <div class="spinner" id="spinnerP" style="display:none;"></div>
-    <span id="txtProcesar">⚡ Procesar {{ stats.pendientes }} pendientes</span>
+    <span id="txtProcesar">⚡ Reintentar análisis de {{ stats.pendientes }} pendientes</span>
   </button>
   <div id="procResult" style="display:none;margin-top:10px;" class="alert alert-success"></div>
 </div>
@@ -201,6 +218,20 @@
 
 <!-- Ranking -->
 {% if candidatos and candidatos[0].score_total is not none %}
+<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:10px;">
+  <p style="font-size:0.74rem;color:var(--gray);line-height:1.6;">
+    Aprobado: score ≥ 60. Los empates se ordenan por bono CV y luego por score regulatorio.<br>
+    Riesgo alto: licencia no activa o no profesional, infracción grave o muy grave pendiente, o cédula sin registro.
+    Riesgo medio: datos del CV que no coinciden o CV ilegible. Riesgo bajo: sin alertas.
+  </p>
+  {% if stats.con_alertas %}
+  <label style="display:flex;align-items:center;gap:8px;font-size:0.8rem;color:var(--gray);cursor:pointer;">
+    <input type="checkbox" id="soloAlertas" onchange="filtrarAlertas(this.checked)"
+           style="accent-color:var(--red);">
+    Ver solo postulantes con alertas ({{ stats.con_alertas }})
+  </label>
+  {% endif %}
+</div>
 <div class="table-wrap">
   <table>
     <thead>
@@ -215,13 +246,15 @@
         <th>Puntos Lic.</th>
         <th>Cit. Pend.</th>
         <th>Estado</th>
+        <th>Riesgo</th>
         <th>Alertas</th>
         <th>Detalle</th>
       </tr>
     </thead>
     <tbody>
       {% for c in candidatos %}
-      <tr {% if loop.first and c.score_total %}style="background:rgba(6,182,212,0.04);"{% endif %}>
+      <tr class="fila-candidato" data-alertas="{{ c.alertas|length }}"
+          {% if loop.first and c.score_total %}style="background:rgba(6,182,212,0.04);"{% endif %}>
         <td style="font-weight:700;color:{% if loop.index == 1 %}var(--cyan){% else %}var(--gray){% endif %};">
           {{ loop.index }}
         </td>
@@ -230,17 +263,17 @@
         <td>
           {% if c.score_total is not none %}
             <span style="font-family:'DM Mono',monospace;font-weight:500;
-              color:{% if c.score_total >= 70 %}var(--green){% elif c.score_total >= 50 %}var(--amber){% else %}var(--red){% endif %};">
+              color:{% if c.score_total >= 80 %}var(--green){% elif c.score_total >= 60 %}var(--amber){% else %}var(--red){% endif %};">
               {{ c.score_total }}/100
             </span>
           {% else %}
             <span style="color:var(--gray);">—</span>
           {% endif %}
         </td>
-        <td>{{ c.score_regulatorio or '—' }}</td>
-        <td>{{ c.score_cv or '—' }}</td>
+        <td>{{ c.score_regulatorio if c.score_regulatorio is not none else '—' }}</td>
+        <td>{{ c.score_cv if c.score_cv is not none else '—' }}</td>
         <td>{{ c.licencia_tipo or '—' }}</td>
-        <td>{{ c.licencia_puntos or '—' }}</td>
+        <td>{{ c.licencia_puntos if c.licencia_puntos is not none else '—' }}</td>
         <td>
           {% if c.citaciones_pendientes %}
             <span style="color:var(--red);">{{ c.citaciones_pendientes }}</span>
@@ -255,6 +288,17 @@
             <span class="pill pill-red">Rechazado</span>
           {% else %}
             <span class="pill pill-amber">Pendiente</span>
+          {% endif %}
+        </td>
+        <td>
+          {% if c.nivel_riesgo == 'alto' %}
+            <span class="pill pill-red">Alto</span>
+          {% elif c.nivel_riesgo == 'medio' %}
+            <span class="pill pill-amber">Medio</span>
+          {% elif c.nivel_riesgo == 'bajo' %}
+            <span class="pill pill-green">Bajo</span>
+          {% else %}
+            <span style="color:var(--gray);">—</span>
           {% endif %}
         </td>
         <td>
@@ -285,7 +329,14 @@
   <div style="font-size:2rem;margin-bottom:12px;">⏳</div>
   <p style="color:var(--gray);font-size:0.9rem;line-height:1.7;">
     Hay <strong style="color:var(--white);">{{ candidatos|length }}</strong> postulante(s) registrados.<br>
-    El ranking estará disponible al cerrar la vacante.
+    {% if analizando %}
+      La convocatoria está cerrada y el sistema está generando el ranking.
+    {% elif puede_procesar %}
+      La convocatoria está cerrada: el ranking se genera automáticamente.
+      Si no aparece, pulsa «Reintentar análisis».
+    {% else %}
+      El ranking estará disponible al cerrar la vacante.
+    {% endif %}
   </p>
 </div>
 
@@ -300,25 +351,49 @@
 
 {% block extra_js %}
 <script>
+// Mientras el análisis corre en segundo plano, recargar para ver el avance
+{% if analizando %}
+setTimeout(() => location.reload(), 8000);
+{% endif %}
+
 async function procesarPendientes(idVacante) {
   document.getElementById('spinnerP').style.display = 'inline-block';
-  document.getElementById('txtProcesar').textContent = 'Procesando…';
+  document.getElementById('txtProcesar').textContent = 'Iniciando…';
   document.getElementById('btnProcesar').disabled = true;
 
   try {
-    const res  = await fetch(`/reclutador/vacante/${idVacante}/procesar`, { method: 'POST' });
+    const res  = await fetch(`/reclutador/vacante/${idVacante}/procesar`, {
+      method: 'POST',
+      headers: { 'X-CSRFToken': document.querySelector('meta[name="csrf-token"]').content }
+    });
     const json = await res.json();
     const box  = document.getElementById('procResult');
-    box.textContent = json.mensaje || 'Procesado.';
+    if (!res.ok || json.error) {
+      box.className = 'alert alert-error';
+      box.textContent = json.error || 'No se pudo iniciar el análisis.';
+      box.style.display = 'block';
+      document.getElementById('spinnerP').style.display = 'none';
+      document.getElementById('txtProcesar').textContent = 'Reintentar análisis';
+      document.getElementById('btnProcesar').disabled = false;
+      return;
+    }
+    box.className = 'alert alert-success';
+    box.textContent = json.mensaje || 'Análisis iniciado.';
     box.style.display = 'block';
     setTimeout(() => location.reload(), 1500);
   } catch(e) {
-    alert('Error al procesar.');
-  } finally {
+    alert('No se pudo iniciar el análisis.');
     document.getElementById('spinnerP').style.display = 'none';
-    document.getElementById('txtProcesar').textContent = 'Procesar pendientes';
+    document.getElementById('txtProcesar').textContent = 'Reintentar análisis';
     document.getElementById('btnProcesar').disabled = false;
   }
+}
+
+//permitir ver primero a los postulantes con alertas
+function filtrarAlertas(soloAlertas) {
+  document.querySelectorAll('.fila-candidato').forEach(fila => {
+    fila.style.display = (!soloAlertas || fila.dataset.alertas !== '0') ? '' : 'none';
+  });
 }
 </script>
 {% endblock %}

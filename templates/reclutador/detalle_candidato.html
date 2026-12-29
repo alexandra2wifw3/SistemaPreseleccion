@@ -20,10 +20,11 @@
       CI: <span style="color:var(--white);">{{ candidato.cedula }}</span><br>
       Teléfono: <span style="color:var(--white);">{{ candidato.telefono or '—' }}</span><br>
       Email: <span style="color:var(--white);">{{ candidato.email or '—' }}</span><br>
-      Postulado: <span style="color:var(--white);">{{ candidato.created_at.strftime('%d/%m/%Y %H:%M') if candidato.created_at else '—' }}</span>
+      Postulado: <span style="color:var(--white);">{{ candidato.created_at.strftime('%d/%m/%Y %H:%M') if candidato.created_at else '—' }}</span><br>
+      Vacante: <span style="color:var(--white);">{{ candidato.vacante_titulo }}</span>
     </div>
     {% if candidato.archivo_pdf %}
-    <a href="{{ candidato.archivo_pdf }}" target="_blank"
+    <a href="{{ url_for('dashboard.ver_cv', id_postulante=candidato.id_postulante) }}" target="_blank" rel="noopener"
        class="btn btn-secondary" style="margin-top:16px;padding:8px 16px;font-size:0.8rem;">
       📄 Ver Hoja de Vida
     </a>
@@ -38,8 +39,8 @@
       <!-- Score total -->
       <div style="text-align:center;">
         <div style="font-family:'DM Mono',monospace;font-size:3.2rem;font-weight:500;line-height:1;
-             color:{% if (candidato.score_total or 0) >= 70 %}var(--green){% elif (candidato.score_total or 0) >= 50 %}var(--amber){% else %}var(--red){% endif %};">
-          {{ candidato.score_total or 0 }}
+             color:{% if candidato.score_total is none %}var(--gray){% elif candidato.score_total >= 80 %}var(--green){% elif candidato.score_total >= 60 %}var(--amber){% else %}var(--red){% endif %};">
+          {{ candidato.score_total if candidato.score_total is not none else '—' }}
         </div>
         <div style="font-size:0.65rem;color:var(--gray);text-transform:uppercase;margin-top:4px;">score / 100</div>
       </div>
@@ -55,6 +56,16 @@
           <span class="pill pill-red">Rechazado</span>
         {% else %}
           <span class="pill pill-amber">Pendiente</span>
+        {% endif %}
+        {% if riesgo %}<br>
+        Riesgo:
+          {% if riesgo == 'alto' %}
+            <span class="pill pill-red">Alto</span>
+          {% elif riesgo == 'medio' %}
+            <span class="pill pill-amber">Medio</span>
+          {% else %}
+            <span class="pill pill-green">Bajo</span>
+          {% endif %}
         {% endif %}
       </div>
     </div>
@@ -100,7 +111,7 @@
     </div>
     <div style="font-family:'DM Mono',monospace;font-size:0.82rem;line-height:2.1;color:var(--gray);">
       Tipo: <span style="color:var(--white);font-size:1.1rem;font-weight:700;">{{ candidato.licencia_tipo or '—' }}</span><br>
-      Puntos: <span style="color:var(--white);">{{ candidato.licencia_puntos or '—' }} / 30</span><br>
+      Puntos: <span style="color:var(--white);">{{ candidato.licencia_puntos if candidato.licencia_puntos is not none else '—' }} / 30</span><br>
       Estado:
       {% if candidato.licencia_estado == 'ACTIVA' %}
         <span class="pill pill-green">ACTIVA</span>
@@ -171,6 +182,55 @@
 </div>
 {% endif %}
 
+<!-- Análisis de la hoja de vida (RF-11) -->
+{% set cv = detalle.analisis_cv if detalle else none %}
+{% if cv %}
+{% set dcv = cv.desglose_cv or {} %}
+<div class="card" style="margin-bottom:16px;">
+  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;flex-wrap:wrap;gap:8px;">
+    <div style="font-size:0.68rem;text-transform:uppercase;letter-spacing:.1em;color:var(--gray);">
+      Análisis de la Hoja de Vida — bono de 0 a 20 puntos
+    </div>
+    {% if cv.metodo %}
+    <span class="pill {% if cv.metodo == 'ia' %}pill-blue{% else %}pill-amber{% endif %}">
+      {% if cv.metodo == 'ia' %}Extracción con IA (Gemini){% else %}Respaldo por palabras clave{% endif %}
+    </span>
+    {% endif %}
+  </div>
+  {% if dcv %}
+  <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;">
+    <div style="background:rgba(255,255,255,0.03);border:1px solid var(--border);border-radius:10px;padding:14px 16px;text-align:center;">
+      <div style="font-size:0.65rem;text-transform:uppercase;color:var(--gray);margin-bottom:6px;">Licencia declarada</div>
+      <div style="font-family:'DM Mono',monospace;font-size:1.3rem;color:var(--white);">{{ dcv.licencia_detectada or '—' }}</div>
+      <div style="font-size:0.6rem;color:var(--gray);">+{{ dcv.pts_licencia }} pts</div>
+    </div>
+    <div style="background:rgba(255,255,255,0.03);border:1px solid var(--border);border-radius:10px;padding:14px 16px;text-align:center;">
+      <div style="font-size:0.65rem;text-transform:uppercase;color:var(--gray);margin-bottom:6px;">Experiencia</div>
+      <div style="font-family:'DM Mono',monospace;font-size:1.3rem;color:var(--white);">+{{ dcv.pts_experiencia }}</div>
+      <div style="font-size:0.6rem;color:var(--gray);">máx. 6 pts</div>
+    </div>
+    <div style="background:rgba(255,255,255,0.03);border:1px solid var(--border);border-radius:10px;padding:14px 16px;text-align:center;">
+      <div style="font-size:0.65rem;text-transform:uppercase;color:var(--gray);margin-bottom:6px;">Experiencia en flotas</div>
+      <div style="font-family:'DM Mono',monospace;font-size:1.3rem;color:var(--white);">+{{ dcv.pts_flota }}</div>
+      <div style="font-size:0.6rem;color:var(--gray);">máx. 4 pts</div>
+    </div>
+    <div style="background:rgba(255,255,255,0.03);border:1px solid var(--border);border-radius:10px;padding:14px 16px;text-align:center;">
+      <div style="font-size:0.65rem;text-transform:uppercase;color:var(--gray);margin-bottom:6px;">Formación</div>
+      <div style="font-family:'DM Mono',monospace;font-size:1.3rem;color:var(--white);">+{{ dcv.pts_formacion }}</div>
+      <div style="font-size:0.6rem;color:var(--gray);">máx. 4 pts</div>
+    </div>
+    <div style="background:rgba(255,255,255,0.03);border:1px solid var(--border);border-radius:10px;padding:14px 16px;text-align:center;">
+      <div style="font-size:0.65rem;text-transform:uppercase;color:var(--gray);margin-bottom:6px;">Total CV</div>
+      <div style="font-family:'DM Mono',monospace;font-size:1.3rem;color:var(--cyan);">{{ dcv.score_aplicado }}</div>
+      <div style="font-size:0.6rem;color:var(--gray);">bruto {{ dcv.score_bruto }} · tope 20</div>
+    </div>
+  </div>
+  {% else %}
+  <p style="font-size:0.82rem;color:var(--gray);">{{ cv.detalle or 'No se pudo analizar la hoja de vida.' }}</p>
+  {% endif %}
+</div>
+{% endif %}
+
 <!-- Infracciones detalladas -->
 {% if detalle and detalle.infracciones %}
 <div class="card">
@@ -231,6 +291,67 @@
 </div>
 {% endif %}
 
+<!-- Historial de consultas (trazabilidad) -->
+<div class="card" style="margin-top:16px;">
+  <div style="font-size:0.68rem;text-transform:uppercase;letter-spacing:.1em;color:var(--gray);margin-bottom:6px;">
+    Historial de consultas — trazabilidad
+  </div>
+  <p style="font-size:0.74rem;color:var(--gray);margin-bottom:14px;line-height:1.6;">
+    Registro de cada paso de este postulante: recepción de la postulación, verificación regulatoria,
+    lectura de la hoja de vida, cálculo del score y accesos al CV. Se toma del archivo
+    <code>logs/trazabilidad.log</code> del sistema.
+  </p>
+  {% if historial %}
+  <div class="table-wrap" style="border:none;border-radius:10px;max-height:360px;overflow-y:auto;">
+    <table>
+      <thead>
+        <tr>
+          <th>Fecha (hora Ecuador)</th>
+          <th>Consulta</th>
+          <th>Resultado</th>
+          <th>Duración</th>
+          <th>Detalle</th>
+          <th>Usuario</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% set nombres_tipo = {
+          'postulacion': 'Postulación recibida',
+          'consulta_simulador': 'Verificación regulatoria',
+          'descarga_cv': 'Descarga del CV',
+          'analisis_cv': 'Análisis del CV',
+          'score': 'Cálculo del score',
+          'ver_cv': 'Apertura del CV',
+          'error': 'Error de procesamiento'
+        } %}
+        {% for h in historial %}
+        <tr>
+          <td style="white-space:nowrap;">{{ h.fecha|fecha(true) }}</td>
+          <td class="td-text">{{ nombres_tipo.get(h.tipo, h.tipo) }}</td>
+          <td>
+            {% if h.estado == 'ok' %}
+              <span class="pill pill-green">OK</span>
+            {% elif h.estado == 'no_encontrado' %}
+              <span class="pill pill-amber">Sin registro</span>
+            {% else %}
+              <span class="pill pill-red">Error</span>
+            {% endif %}
+          </td>
+          <td style="white-space:nowrap;">{{ '%.1f s'|format(h.duracion_ms / 1000) if h.duracion_ms is not none else '—' }}</td>
+          <td class="td-text" style="font-size:0.76rem;color:var(--gray);">{{ h.detalle or '—' }}</td>
+          <td class="td-text" style="font-size:0.76rem;">
+            {% if h.origen == 'reclutador' %}{{ session.get('reclutador_nombre') or 'Reclutador' }}{% else %}Sistema (automático){% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+    <p style="font-size:0.8rem;color:var(--gray);">Aún no hay consultas registradas para este postulante.</p>
+  {% endif %}
+</div>
+
 <!-- Modal: Cronología de puntos -->
 {% if detalle and detalle.historial_puntos %}
 <div id="modalCronologia" onclick="if(event.target===this) this.style.display='none'" style="
@@ -280,7 +401,7 @@
         <tbody>
           {% for h in detalle.historial_puntos %}
           <tr>
-            <td class="td-text" style="white-space:nowrap;">{{ h.fecha }}</td>
+            <td class="td-text" style="white-space:nowrap;">{{ h.fecha|fecha(true) }}</td>
             <td class="td-text">{{ h.observacion or '—' }}</td>
             <td style="text-transform:uppercase;font-size:0.72rem;color:var(--gray);">{{ h.tipo_movimiento or '—' }}</td>
             <td>{{ h.puntos_anterior }}</td>

@@ -58,9 +58,11 @@
           Ver Postulantes →
         </a>
         {% if v.estado == 'abierta' and not expirada %}
-        <form method="POST" action="/reclutador/vacante/{{ v.id_vacante }}/cerrar" style="margin:0;">
-          <button type="submit" class="btn btn-danger" style="width:100%;justify-content:center;"
-            onclick="return confirm('¿Cerrar esta vacante? Ya no se aceptarán nuevas postulaciones.')">
+        <form method="POST" action="/reclutador/vacante/{{ v.id_vacante }}/cerrar" style="margin:0;"
+              onsubmit="if (!confirm('¿Cerrar esta vacante? Ya no se aceptarán nuevas postulaciones y el sistema analizará a los postulantes.')) return false;
+                        const b = this.querySelector('button'); b.disabled = true; b.textContent = 'Cerrando…'; return true;">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+          <button type="submit" class="btn btn-danger" style="width:100%;justify-content:center;">
             Cerrar vacante
           </button>
         </form>
