@@ -1,3 +1,7 @@
 .env
 venv/
+.venv/
 __pycache__/
+*.pyc
+# Trazabilidad (logs con datos de postulantes): no se sube al repositorio
+logs/
