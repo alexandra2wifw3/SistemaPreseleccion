@@ -4,6 +4,7 @@ python-dotenv
 bcrypt
 supabase
 pdfplumber
+pdfminer.six
 requests
 gunicorn
 google-genai
