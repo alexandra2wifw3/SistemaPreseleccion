@@ -15,6 +15,7 @@
     </p>
 
     <form method="POST" action="/login" style="display:flex;flex-direction:column;gap:16px;">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
       <div class="field">
         <label class="field-label">Correo electrónico</label>
         <input type="email" name="email" class="field-input" placeholder="reclutador@empresa.com" required />

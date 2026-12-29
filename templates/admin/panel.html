@@ -9,17 +9,6 @@
   </div>
 </div>
 
-{% with messages = get_flashed_messages(with_categories=true) %}
-  {% for category, message in messages %}
-    <div style="padding:10px 14px;border-radius:8px;margin-bottom:16px;font-size:0.84rem;
-      background:{% if category=='error' %}rgba(239,68,68,0.1){% elif category=='success' %}rgba(16,185,129,0.1){% else %}rgba(59,130,246,0.1){% endif %};
-      color:{% if category=='error' %}var(--red){% elif category=='success' %}var(--green){% else %}var(--cyan){% endif %};
-      border:1px solid {% if category=='error' %}rgba(239,68,68,0.25){% elif category=='success' %}rgba(16,185,129,0.25){% else %}rgba(59,130,246,0.25){% endif %};">
-      {{ message }}
-    </div>
-  {% endfor %}
-{% endwith %}
-
 <!-- Stat -->
 <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px;margin-bottom:28px;">
   <div class="card">
@@ -59,7 +48,9 @@
         <td>
           <form method="POST"
                 action="/admin/reclutadores/{{ r.id_reclutador }}/eliminar"
-                onsubmit="return confirm('¿Eliminar a {{ r.nombre }}? Esta acción no se puede deshacer.')">
+                data-nombre="{{ r.nombre }}"
+                onsubmit="return confirm('¿Eliminar a ' + this.dataset.nombre + '? Esta acción no se puede deshacer.')">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <button type="submit"
                     style="padding:5px 12px;border-radius:6px;border:1px solid rgba(239,68,68,0.3);
                            background:rgba(239,68,68,0.08);color:var(--red);font-size:0.78rem;
