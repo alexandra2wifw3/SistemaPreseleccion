@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block title %}Página no encontrada{% endblock %}
+
+{% block content %}
+<div style="max-width:520px;margin:60px auto;text-align:center;">
+  <div class="card" style="padding:56px 40px;">
+    <div style="font-size:3rem;margin-bottom:16px;">🔎</div>
+    <h2 style="font-size:1.5rem;font-weight:800;margin-bottom:10px;">Página no encontrada</h2>
+    <p style="color:var(--gray);font-size:0.9rem;line-height:1.7;margin-bottom:28px;">
+      El recurso que buscas no existe o no tienes permiso para verlo.
+    </p>
+    {% if session.get('reclutador_id') %}
+      <a href="/reclutador/vacantes" class="btn btn-secondary">← Volver a mis vacantes</a>
+    {% elif session.get('admin_id') %}
+      <a href="/admin/panel" class="btn btn-secondary">← Volver al panel</a>
+    {% else %}
+      <a href="/" class="btn btn-secondary">← Ver convocatorias</a>
+    {% endif %}
+  </div>
+</div>
+{% endblock %}
